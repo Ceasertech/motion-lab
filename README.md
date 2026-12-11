@@ -2,7 +2,9 @@
 
 Particle, physics, fluid and shader effects as drop-in React UI elements. 72 effects, from a real GPU fluid simulation to a 3D sand sculpture you can blow apart with the cursor.
 
-## Try it
+**Live demo:** https://ceasertech.github.io/motion-lab/
+
+## Try it locally
 
 ```bash
 npm install
@@ -16,7 +18,7 @@ Open the address it prints. The gallery lists every effect: pick one, tune the s
 Install it straight from this repository:
 
 ```bash
-npm install github:<owner>/motion-lab
+npm install github:Ceasertech/motion-lab
 ```
 
 Then drop an effect in. It fills its container, so give the wrapper a size.
