@@ -1,0 +1,12 @@
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import Gallery from "./Gallery";
+import Examples from "./Examples";
+import "./index.css";
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <Gallery />
+    <Examples />
+  </StrictMode>,
+);
