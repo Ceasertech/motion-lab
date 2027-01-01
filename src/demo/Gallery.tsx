@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Maximize2, Pause, Play, RotateCcw, Search } from "lucide-react";
 import { ALL_EFFECTS, CATEGORIES } from "../engines/effects/registry";
 import type { Control, EffectDef, Params, Pointer } from "../engines/effects/core";
+import { observeInView } from "../react/visibility";
 import { createEngine, defaults, isLite, prefersReduced, type Engine } from "../react/engines";
 
 /**
@@ -58,6 +59,7 @@ const SandUpload = ({
   const inputRef = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState<string>("");
   const [error, setError] = useState("");
+  const uploadRequest = useRef(0);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -71,16 +73,19 @@ const SandUpload = ({
 
   const load = async (file?: File | null) => {
     if (!file) return;
+    const request = ++uploadRequest.current;
     setError("");
     if (!file.type.startsWith("image/")) {
       setError("That file is not a picture. Try a JPG, PNG or WebP.");
       return;
     }
     try {
-      await engine.current?.loadImage?.(file);
-      onLoaded();
+      const current = engine.current;
+      if (!current?.loadImage) throw new Error("Effect is unavailable");
+      await current.loadImage(file);
+      if (request === uploadRequest.current && current === engine.current) onLoaded();
     } catch {
-      setError("That picture could not be read. Try another one.");
+      if (request === uploadRequest.current) setError("That picture could not be read. Try another one.");
     }
   };
 
@@ -202,14 +207,13 @@ const Stage = ({ def, lite, onPrev, onNext }: { def: EffectDef; lite: boolean; o
   const pointer = useRef<Pointer>({ x: -9999, y: -9999, px: -9999, py: -9999, down: false, inside: false });
   const [params, setParams] = useState<Params>(() => defaults(def));
   const [playing, setPlaying] = useState(() => !prefersReduced());
+  const hasDrawn = useRef(false);
   const [failed, setFailed] = useState(false);
   const [nonce, setNonce] = useState(0);
   const [inView, setInView] = useState(true);
   const paramsRef = useRef(params);
   paramsRef.current = params;
-  // Changes exactly when the engine is rebuilt, so the rebuild gets a fresh
-  // canvas: a WebGL context that was released cannot be used again.
-  const canvasKey = useMemo(() => Math.random().toString(36).slice(2), [def, lite, nonce]);
+  const canvasKey = `${def.id}:${lite}:${nonce}`;
 
   // Build the engine for this effect (and rebuild on reset).
   useEffect(() => {
@@ -223,6 +227,7 @@ const Stage = ({ def, lite, onPrev, onNext }: { def: EffectDef; lite: boolean; o
       return;
     }
     e.setParams(live);
+    hasDrawn.current = false;
     engine.current = e;
     return () => {
       e?.destroy();
@@ -252,25 +257,28 @@ const Stage = ({ def, lite, onPrev, onNext }: { def: EffectDef; lite: boolean; o
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
-    const io = new IntersectionObserver(([en]) => setInView(en.isIntersecting), { threshold: 0.1 });
-    io.observe(el);
-    return () => io.disconnect();
+    return observeInView(el, setInView, 0.1);
   }, []);
 
   useEffect(() => {
     const sync = () => {
       const e = engine.current;
       if (!e) return;
-      if (playing && inView && !document.hidden) e.start();
-      else {
+      if (playing && inView && !document.hidden) {
+        e.start();
+        hasDrawn.current = true;
+      } else {
         e.stop();
-        if (!playing) e.still();
+        if (!playing && !hasDrawn.current && inView && !document.hidden) {
+          e.still();
+          hasDrawn.current = true;
+        }
       }
     };
     sync();
     document.addEventListener("visibilitychange", sync);
     return () => document.removeEventListener("visibilitychange", sync);
-  }, [playing, inView, nonce, def, failed]);
+  }, [playing, inView, nonce, def, failed, lite]);
 
   const local = (e: React.PointerEvent) => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -288,8 +296,7 @@ const Stage = ({ def, lite, onPrev, onNext }: { def: EffectDef; lite: boolean; o
           className="relative h-[66vh] min-h-[380px] overflow-hidden rounded-2xl border border-white/10 bg-black data-[drop=on]:ring-2 data-[drop=on]:ring-white"
           style={{ touchAction: "none" }}
         >
-          {/* Keyed by the restart counter: a released WebGL context cannot be
-              reused, so every rebuild gets a brand new canvas. */}
+          {/* Keyed by restart and quality so engine changes get a fresh canvas. */}
           <canvas key={`base-${canvasKey}`} ref={baseRef} className="absolute inset-0 h-full w-full" aria-hidden="true" />
           {def.kind === "fluid" && def.sparks && (
             <canvas key={`overlay-${canvasKey}`} ref={overlayRef} className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true" />
@@ -310,12 +317,20 @@ const Stage = ({ def, lite, onPrev, onNext }: { def: EffectDef; lite: boolean; o
               engine.current?.move(p.x, p.y);
             }}
             onPointerDown={(e) => {
-              e.currentTarget.setPointerCapture(e.pointerId);
+              e.currentTarget.setPointerCapture?.(e.pointerId);
               const p = local(e);
               Object.assign(pointer.current, { x: p.x, y: p.y, px: p.x, py: p.y, down: true, inside: true });
               engine.current?.down(p.x, p.y);
             }}
             onPointerUp={() => {
+              pointer.current.down = false;
+              engine.current?.up();
+            }}
+            onPointerCancel={() => {
+              Object.assign(pointer.current, { inside: false, down: false });
+              engine.current?.leave();
+            }}
+            onLostPointerCapture={() => {
               pointer.current.down = false;
               engine.current?.up();
             }}

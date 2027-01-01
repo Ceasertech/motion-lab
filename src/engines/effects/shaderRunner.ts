@@ -8,6 +8,7 @@
  * palette function that follows the Colour control.
  */
 import type { Control, Params, Pointer } from "./core";
+import { GLResources } from "../glResources";
 
 const PRELUDE = `
 precision highp float;
@@ -49,6 +50,7 @@ const uniformValue = (c: Control, v: Params[string]): number => {
 export class ShaderRunner {
   private gl: WebGLRenderingContext;
   private program: WebGLProgram;
+  private resources: GLResources;
   private loc: Record<string, WebGLUniformLocation | null> = {};
   private raf = 0;
   private running = false;
@@ -67,6 +69,7 @@ export class ShaderRunner {
     const gl = canvas.getContext("webgl", { antialias: false, alpha: false, preserveDrawingBuffer: false });
     if (!gl) throw new Error("no webgl");
     this.gl = gl;
+    this.resources = new GLResources(gl);
     this.scale = lite ? 0.5 : Math.min(window.devicePixelRatio || 1, 1.25);
 
     const decls = controls.map((c) => `uniform float u_${c.key};`).join("\n");
@@ -77,28 +80,21 @@ void main() {
   vec2 p = (gl_FragCoord.xy * 2.0 - uRes) / uRes.y;
   gl_FragColor = vec4(clamp(effect(uv, p), 0.0, 1.0), 1.0);
 }`;
-    const compile = (type: number, s: string) => {
-      const sh = gl.createShader(type)!;
-      gl.shaderSource(sh, s);
-      gl.compileShader(sh);
-      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh) || "compile");
-      return sh;
-    };
-    const program = gl.createProgram()!;
-    gl.attachShader(program, compile(gl.VERTEX_SHADER, VERT));
-    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, src));
-    gl.bindAttribLocation(program, 0, "a");
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || "link");
-    this.program = program;
-    gl.useProgram(program);
-    for (const n of ["uRes", "uTime", "uMouse", ...controls.map((c) => `u_${c.key}`)]) this.loc[n] = gl.getUniformLocation(program, n);
+    try {
+      const program = this.resources.program(VERT, src, "a");
+      this.program = program;
+      gl.useProgram(program);
+      for (const n of ["uRes", "uTime", "uMouse", ...controls.map((c) => `u_${c.key}`)]) this.loc[n] = gl.getUniformLocation(program, n);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    this.resize();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.resources.buffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      this.resize();
+    } catch (error) {
+      this.resources.destroy();
+      throw error;
+    }
   }
 
   resize() {
@@ -150,6 +146,6 @@ void main() {
 
   destroy() {
     this.stop();
-    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    this.resources.destroy();
   }
 }

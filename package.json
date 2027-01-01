@@ -22,13 +22,16 @@
     "build:lib": "vite build --config vite.lib.config.ts && tsc -p tsconfig.build.json",
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "prepare": "npm run build:lib"
+    "prepare": "npm run build:lib",
+    "test": "playwright test",
+    "test:unit": "node --test tests/unit.test.mjs"
   },
   "peerDependencies": {
     "react": ">=18",
     "react-dom": ">=18"
   },
   "devDependencies": {
+    "@playwright/test": "^1.55.1",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react-swc": "^3.11.0",

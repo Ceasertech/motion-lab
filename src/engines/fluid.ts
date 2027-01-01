@@ -10,6 +10,8 @@
  * done in the shader, so it does not depend on float-texture filtering.
  */
 
+import { GLResources, type GL } from "./glResources";
+
 export type FluidColorMode = "rainbow" | "brand" | "ink" | "mono";
 
 export type FluidParams = {
@@ -188,8 +190,6 @@ const FRAG = {
     }`,
 };
 
-type GL = WebGLRenderingContext | WebGL2RenderingContext;
-
 type FBO = {
   texture: WebGLTexture;
   fbo: WebGLFramebuffer;
@@ -230,6 +230,9 @@ const BRAND: [number, number, number][] = [
 
 export class FluidSim {
   private gl: GL;
+  private resources: GLResources;
+  private targets: FBO[] = [];
+  private targetSize = "";
   private canvas: HTMLCanvasElement;
   private progs!: Record<keyof typeof FRAG, Program>;
   private velocity!: DoubleFBO;
@@ -250,6 +253,7 @@ export class FluidSim {
   private constructor(canvas: HTMLCanvasElement, gl: GL, params: FluidParams, quality: FluidQuality, transparent: boolean) {
     this.canvas = canvas;
     this.gl = gl;
+    this.resources = new GLResources(gl);
     this.params = params;
     this.quality = quality;
     this.transparent = transparent;
@@ -266,10 +270,11 @@ export class FluidSim {
     if (!gl) return null;
     const sim = new FluidSim(canvas, gl, params, quality, transparent);
     try {
-      if (!sim.pickFormat()) return null;
+      if (!sim.pickFormat()) { sim.destroy(); return null; }
       sim.compile();
       sim.buildTargets();
     } catch {
+      sim.destroy();
       return null;
     }
     return sim;
@@ -288,29 +293,16 @@ export class FluidSim {
     // Probe: some phones advertise half floats but cannot render to them.
     const probe = this.makeFBO(4, 4);
     const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-    gl.deleteTexture(probe.texture);
-    gl.deleteFramebuffer(probe.fbo);
+    this.resources.deleteTarget(probe.texture, probe.fbo);
+    this.targets = [];
     return ok;
   }
 
   private compile() {
     const gl = this.gl;
-    const shader = (type: number, src: string) => {
-      const s = gl.createShader(type)!;
-      gl.shaderSource(s, src);
-      gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || "shader");
-      return s;
-    };
-    const vert = shader(gl.VERTEX_SHADER, VERT);
     const progs = {} as Record<keyof typeof FRAG, Program>;
     for (const [name, src] of Object.entries(FRAG) as [keyof typeof FRAG, string][]) {
-      const program = gl.createProgram()!;
-      gl.attachShader(program, vert);
-      gl.attachShader(program, shader(gl.FRAGMENT_SHADER, src));
-      gl.bindAttribLocation(program, 0, "aPosition");
-      gl.linkProgram(program);
-      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || "link");
+      const program = this.resources.program(VERT, src, "aPosition");
       const uniforms: Program["uniforms"] = {};
       const n = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) as number;
       for (let i = 0; i < n; i++) {
@@ -322,9 +314,9 @@ export class FluidSim {
     this.progs = progs;
 
     // One full-screen quad, drawn as two triangles.
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.resources.buffer());
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, -1, 1, 1, 1, 1, -1]), gl.STATIC_DRAW);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.resources.buffer());
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0, 1, 2, 0, 2, 3]), gl.STATIC_DRAW);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.enableVertexAttribArray(0);
@@ -333,20 +325,20 @@ export class FluidSim {
   private makeFBO(w: number, h: number): FBO {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
-    const texture = gl.createTexture()!;
+    const texture = this.resources.texture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, this.format.internal, w, h, 0, this.format.format, this.format.type, null);
-    const fbo = gl.createFramebuffer()!;
+    const fbo = this.resources.framebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
     gl.viewport(0, 0, w, h);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    return {
+    const target: FBO = {
       texture,
       fbo,
       width: w,
@@ -358,6 +350,8 @@ export class FluidSim {
         return unit;
       },
     };
+    this.targets.push(target);
+    return target;
   }
 
   private makeDouble(w: number, h: number): DoubleFBO {
@@ -374,15 +368,23 @@ export class FluidSim {
   }
 
   private size(res: number) {
-    const aspect = this.canvas.width / Math.max(1, this.canvas.height);
-    const min = Math.round(res);
-    const max = Math.round(res * Math.max(aspect, 1 / aspect));
+    // Hidden, collapsed and very wide containers must not allocate enormous
+    // textures. Preserve aspect as closely as possible within GPU limits.
+    const aspect = Math.max(1, this.canvas.width) / Math.max(1, this.canvas.height);
+    const limit = Math.min(4096, Number(this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE)) || 4096);
+    const min = Math.max(1, Math.round(Math.min(res, limit / Math.max(aspect, 1 / aspect))));
+    const max = Math.max(1, Math.min(limit, Math.round(min * Math.max(aspect, 1 / aspect))));
     return aspect >= 1 ? { w: max, h: min } : { w: min, h: max };
   }
 
   private buildTargets() {
     const sim = this.size(this.quality.simResolution);
     const dye = this.size(this.quality.dyeResolution);
+    const targetSize = `${sim.w}:${sim.h}:${dye.w}:${dye.h}`;
+    if (targetSize === this.targetSize) return;
+    for (const target of this.targets) this.resources.deleteTarget(target.texture, target.fbo);
+    this.targets = [];
+    this.targetSize = targetSize;
     this.velocity = this.makeDouble(sim.w, sim.h);
     this.pressure = this.makeDouble(sim.w, sim.h);
     this.divergence = this.makeFBO(sim.w, sim.h);
@@ -576,6 +578,8 @@ export class FluidSim {
 
   destroy() {
     this.stop();
-    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    this.resources.destroy();
+    this.targets = [];
+    this.targetSize = "";
   }
 }

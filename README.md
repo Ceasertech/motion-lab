@@ -50,7 +50,7 @@ import { Effect, FluidBackground } from "motion-lab";
 | `lite` | Force the lighter version. Default: automatic on phones and slower machines |
 | `label` | Accessible name. Leave out for decorative backgrounds |
 
-A ref gives `loadImage(file)`, which turns a picture into the figure for `particle-scatter` and `sand-3d`, and `restart()`.
+Decorative effects with `interactive={false}` allow clicks through to underlying controls. A ref gives `loadImage(file)`, which turns a picture into the figure for `particle-scatter` and `sand-3d`, and `restart()`.
 
 ### `<FluidBackground>`
 
@@ -70,9 +70,9 @@ The engines are plain TypeScript: `FluidSim`, `ParticleField`, `Sand3D`, `Scatte
 ## Good manners built in
 
 - Effects pause when scrolled off screen or when the tab is hidden.
-- Visitors who turn on reduced motion get a still frame.
+- Visitors who turn on reduced motion get a still frame; changing the preference while the component is mounted also stops or resumes its animation.
 - Phones and slower machines get fewer particles and a lower resolution.
-- Devices without WebGL show nothing rather than breaking the page.
+- Devices without WebGL show nothing rather than breaking the page. GPU resources are released after effects unmount or rebuild, including when React StrictMode replays mount effects.
 - Uploaded pictures never leave the visitor's browser.
 
 ## Scripts
@@ -83,3 +83,7 @@ The engines are plain TypeScript: `FluidSim`, `ParticleField`, `Sand3D`, `Scatte
 | `npm run build` | The gallery as a static site, in `dist-demo/` |
 | `npm run build:lib` | The installable library, in `dist/` |
 | `npm run typecheck` | Type-check everything |
+| `npm test` | Run browser regression checks |
+| `npm run test:unit` | Check WebGL resource-management logic |
+
+Install the browser once with `npx playwright install chromium` before running the tests. The checks cover the public gallery, StrictMode, quality and preset changes, pause and reduced motion, click-through decorative effects, and fluid framebuffer resizing.

@@ -3,6 +3,7 @@
  * interface (start, stop, still, destroy, setParams, pointer input), so the
  * <Effect> component and the demo gallery can host any effect the same way.
  */
+import { observeResize } from "./visibility";
 import { FluidSim, type FluidParams } from "../engines/fluid";
 import { ParticleField, DEFAULT_PARTICLES, type ParticleParams } from "../engines/particles";
 import { ShaderRunner } from "../engines/effects/shaderRunner";
@@ -36,7 +37,8 @@ export const defaults = (def: EffectDef): Params => Object.fromEntries(def.contr
 // ── Engines: one adapter per kind of effect ─────────────────────────────
 
 export const make2d = (canvas: HTMLCanvasElement, def: Extract<EffectDef, { kind: "2d" }>, params: Params, pointer: Pointer, lite: boolean): Engine => {
-  const ctx = canvas.getContext("2d")!;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas 2D is unavailable");
   const api: Api = { ctx, w: 1, h: 1, pointer, params, lite, time: 0 };
   const fit = () => {
     const dpr = Math.min(window.devicePixelRatio || 1, lite ? 1 : 2);
@@ -67,11 +69,11 @@ export const make2d = (canvas: HTMLCanvasElement, def: Extract<EffectDef, { kind
     last = now;
     raf = requestAnimationFrame(loop);
   };
-  const ro = new ResizeObserver(() => {
+  const disconnectResize = observeResize(canvas, () => {
     fit();
     inst.resize?.();
+    if (!running) tick(0);
   });
-  ro.observe(canvas);
   return {
     start() {
       if (running) return;
@@ -89,7 +91,7 @@ export const make2d = (canvas: HTMLCanvasElement, def: Extract<EffectDef, { kind
     destroy() {
       running = false;
       cancelAnimationFrame(raf);
-      ro.disconnect();
+      disconnectResize();
     },
     setParams(p) {
       Object.assign(params, p);
@@ -103,14 +105,13 @@ export const make2d = (canvas: HTMLCanvasElement, def: Extract<EffectDef, { kind
 
 export const makeShader = (canvas: HTMLCanvasElement, def: Extract<EffectDef, { kind: "shader" }>, params: Params, pointer: Pointer, lite: boolean): Engine => {
   const r = new ShaderRunner(canvas, def.frag, def.controls, params, pointer, lite);
-  const ro = new ResizeObserver(() => r.resize());
-  ro.observe(canvas);
+  const disconnectResize = observeResize(canvas, () => r.resize());
   return {
     start: () => r.start(),
     stop: () => r.stop(),
     still: () => r.still(),
     destroy: () => {
-      ro.disconnect();
+      disconnectResize();
       r.destroy();
     },
     setParams: (p) => Object.assign(params, p),
@@ -125,14 +126,13 @@ export const makeParticles = (canvas: HTMLCanvasElement, def: Extract<EffectDef,
   const p: ParticleParams = { ...DEFAULT_PARTICLES, ...(def.particles as Partial<ParticleParams>) };
   if (lite) p.count = Math.round(p.count * 0.45);
   const f = new ParticleField(canvas, p);
-  const ro = new ResizeObserver(() => f.resize());
-  ro.observe(canvas);
+  const disconnectResize = observeResize(canvas, () => f.resize());
   return {
     start: () => f.start(),
     stop: () => f.stop(),
     still: () => f.still(),
     destroy: () => {
-      ro.disconnect();
+      disconnectResize();
       f.destroy();
     },
     setParams(next) {
@@ -151,8 +151,10 @@ export const makeParticles = (canvas: HTMLCanvasElement, def: Extract<EffectDef,
 export const makeFluid = (canvas: HTMLCanvasElement, overlay: HTMLCanvasElement | null, def: Extract<EffectDef, { kind: "fluid" }>, lite: boolean): Engine | null => {
   const fit = () => {
     const dpr = Math.min(window.devicePixelRatio || 1, lite ? 1 : 1.5);
-    canvas.width = Math.round(canvas.clientWidth * dpr);
-    canvas.height = Math.round(canvas.clientHeight * dpr);
+    const width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    const height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
   };
   fit();
   const base = { pressureIterations: lite ? 10 : 20, ...(def.fluid as Partial<FluidParams>) } as FluidParams;
@@ -160,13 +162,12 @@ export const makeFluid = (canvas: HTMLCanvasElement, overlay: HTMLCanvasElement 
   if (!sim) return null;
   sim.randomSplats(6);
   const sparks = def.sparks && overlay ? new ParticleField(overlay, { ...DEFAULT_PARTICLES, mode: "sparks", colorMode: "brand", trails: 0, glow: true, size: 1.4 }) : null;
-  const ro = new ResizeObserver(() => {
+  const disconnectResize = observeResize(canvas, () => {
     fit();
     sim.resize();
     sim.randomSplats(4);
     sparks?.resize();
   });
-  ro.observe(canvas);
   let prev: { x: number; y: number } | null = null;
   return {
     start() {
@@ -181,7 +182,7 @@ export const makeFluid = (canvas: HTMLCanvasElement, overlay: HTMLCanvasElement 
       sim.still();
     },
     destroy() {
-      ro.disconnect();
+      disconnectResize();
       sim.destroy();
       sparks?.destroy();
     },
@@ -214,14 +215,13 @@ export const makeFluid = (canvas: HTMLCanvasElement, overlay: HTMLCanvasElement 
 
 export const makeSand = (canvas: HTMLCanvasElement, lite: boolean): Engine => {
   const s = new Sand3D(canvas, { ...DEFAULT_SAND }, lite);
-  const ro = new ResizeObserver(() => s.resize());
-  ro.observe(canvas);
+  const disconnectResize = observeResize(canvas, () => s.resize());
   return {
     start: () => s.start(),
     stop: () => s.stop(),
     still: () => s.still(),
     destroy: () => {
-      ro.disconnect();
+      disconnectResize();
       s.destroy();
     },
     setParams: (p) => Object.assign(s.params, p),
@@ -237,14 +237,13 @@ export const makeSand = (canvas: HTMLCanvasElement, lite: boolean): Engine => {
 
 export const makeScatter = (canvas: HTMLCanvasElement, lite: boolean): Engine => {
   const s = new Scatter3D(canvas, { ...DEFAULT_SCATTER }, lite);
-  const ro = new ResizeObserver(() => s.resize());
-  ro.observe(canvas);
+  const disconnectResize = observeResize(canvas, () => s.resize());
   return {
     start: () => s.start(),
     stop: () => s.stop(),
     still: () => s.still(),
     destroy: () => {
-      ro.disconnect();
+      disconnectResize();
       s.destroy();
     },
     setParams: (p) => {
