@@ -11,6 +11,8 @@
  * Plain WebGL1: a lit mesh for the pile, point sprites for the grains.
  */
 
+import { GLResources } from "./glResources";
+
 export type SandParams = {
   tool: "pour" | "dig" | "orbit";
   rate: number;
@@ -176,10 +178,13 @@ export class Sand3D {
   private gv: Float32Array; // grain velocities
   private gc: Float32Array; // grain colours
   private alive = 0;
+  private resources: GLResources;
   private progs: { mesh: WebGLProgram; pts: WebGLProgram; bg: WebGLProgram };
   private bufs: Record<string, WebGLBuffer>;
   private raf = 0;
   private running = false;
+  private disposed = false;
+  private imageRequest = 0;
   private last = 0;
   private t = 0;
   private emitAcc = 0;
@@ -201,6 +206,7 @@ export class Sand3D {
     const gl = canvas.getContext("webgl", { antialias: !lite, alpha: false });
     if (!gl) throw new Error("no webgl");
     this.gl = gl;
+    this.resources = new GLResources(gl);
     this.params = params;
     this.n = lite ? 72 : 120;
     this.cell = 2 / (this.n - 1);
@@ -216,44 +222,37 @@ export class Sand3D {
     this.gv = new Float32Array(this.cap * 3);
     this.gc = new Float32Array(this.cap * 3);
 
-    const prog = (vs: string, fs: string) => {
-      const p = gl.createProgram()!;
-      for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]] as const) {
-        const s = gl.createShader(type)!;
-        gl.shaderSource(s, src);
-        gl.compileShader(s);
-        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || "shader");
-        gl.attachShader(p, s);
-      }
-      gl.linkProgram(p);
-      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || "link");
-      return p;
-    };
-    this.progs = { mesh: prog(MESH_VS, MESH_FS), pts: prog(PT_VS, PT_FS), bg: prog(BG_VS, BG_FS) };
+    try {
+      const prog = (vs: string, fs: string) => this.resources.program(vs, fs);
+      this.progs = { mesh: prog(MESH_VS, MESH_FS), pts: prog(PT_VS, PT_FS), bg: prog(BG_VS, BG_FS) };
 
-    const buf = () => gl.createBuffer()!;
-    this.bufs = { pos: buf(), nrm: buf(), col: buf(), idx: buf(), gpos: buf(), gcol: buf(), bg: buf() };
-    const idx: number[] = [];
-    for (let z = 0; z < this.n - 1; z++)
-      for (let x = 0; x < this.n - 1; x++) {
-        const a = z * this.n + x;
-        idx.push(a, a + this.n, a + 1, a + 1, a + this.n, a + this.n + 1);
+      const buf = () => this.resources.buffer();
+      this.bufs = { pos: buf(), nrm: buf(), col: buf(), idx: buf(), gpos: buf(), gcol: buf(), bg: buf() };
+      const idx: number[] = [];
+      for (let z = 0; z < this.n - 1; z++)
+        for (let x = 0; x < this.n - 1; x++) {
+          const a = z * this.n + x;
+          idx.push(a, a + this.n, a + 1, a + 1, a + this.n, a + this.n + 1);
+        }
+      this.idxCount = idx.length;
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.bufs.idx);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+      for (const k of ["pos", "nrm", "col"]) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.bufs[k]);
+        gl.bufferData(gl.ARRAY_BUFFER, N * 3 * 4, gl.DYNAMIC_DRAW);
       }
-    this.idxCount = idx.length;
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.bufs.idx);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
-    for (const k of ["pos", "nrm", "col"]) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.bufs[k]);
-      gl.bufferData(gl.ARRAY_BUFFER, N * 3 * 4, gl.DYNAMIC_DRAW);
+      for (const k of ["gpos", "gcol"]) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.bufs[k]);
+        gl.bufferData(gl.ARRAY_BUFFER, this.cap * 3 * 4, gl.DYNAMIC_DRAW);
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.bufs.bg);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      gl.enable(gl.DEPTH_TEST);
+      this.resize();
+    } catch (error) {
+      this.resources.destroy();
+      throw error;
     }
-    for (const k of ["gpos", "gcol"]) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.bufs[k]);
-      gl.bufferData(gl.ARRAY_BUFFER, this.cap * 3 * 4, gl.DYNAMIC_DRAW);
-    }
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.bufs.bg);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-    gl.enable(gl.DEPTH_TEST);
-    this.resize();
   }
 
   resize() {
@@ -277,7 +276,13 @@ export class Sand3D {
    * The image never leaves the visitor's browser.
    */
   async loadImage(file: Blob) {
+    if (this.disposed) throw new Error("Effect has been destroyed");
+    const request = ++this.imageRequest;
     const bmp = await createImageBitmap(file);
+    if (this.disposed || request !== this.imageRequest) {
+      bmp.close();
+      throw new Error("Image loading was superseded");
+    }
     const n = this.n;
     const c = document.createElement("canvas");
     c.width = c.height = n;
@@ -734,7 +739,9 @@ export class Sand3D {
     this.draw();
   }
   destroy() {
+    this.disposed = true;
+    this.imageRequest++;
     this.stop();
-    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    this.resources.destroy();
   }
 }

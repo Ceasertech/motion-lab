@@ -12,6 +12,8 @@
  * Plain WebGL1 point sprites; the physics runs on the CPU over flat arrays.
  */
 
+import { GLResources } from "./glResources";
+
 export type ScatterShape = "sculpture" | "sphere" | "name" | "picture";
 
 export type ScatterParams = {
@@ -104,6 +106,7 @@ const SANDS: Record<ScatterParams["sand"], V3[]> = {
 
 export class Scatter3D {
   private gl: WebGLRenderingContext;
+  private resources: GLResources;
   private prog: WebGLProgram;
   private buf: { pos: WebGLBuffer; col: WebGLBuffer; loose: WebGLBuffer };
   private loc: { pos: number; col: number; loose: number; vp: WebGLUniformLocation | null; size: WebGLUniformLocation | null; scale: WebGLUniformLocation | null };
@@ -117,6 +120,8 @@ export class Scatter3D {
   private loose = new Float32Array(0);
   private raf = 0;
   private running = false;
+  private disposed = false;
+  private imageRequest = 0;
   private last = 0;
   private t = 0;
   private swayT = 0;
@@ -133,31 +138,28 @@ export class Scatter3D {
     const gl = canvas.getContext("webgl", { antialias: false, alpha: false });
     if (!gl) throw new Error("no webgl");
     this.gl = gl;
+    this.resources = new GLResources(gl);
     this.params = params;
     this.max = lite ? 40000 : 120000;
-    const p = gl.createProgram()!;
-    for (const [type, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, FS]] as const) {
-      const s = gl.createShader(type)!;
-      gl.shaderSource(s, src);
-      gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || "shader");
-      gl.attachShader(p, s);
+    try {
+      const p = this.resources.program(VS, FS);
+      this.prog = p;
+      this.buf = { pos: this.resources.buffer(), col: this.resources.buffer(), loose: this.resources.buffer() };
+      this.loc = {
+        pos: gl.getAttribLocation(p, "aPos"),
+        col: gl.getAttribLocation(p, "aCol"),
+        loose: gl.getAttribLocation(p, "aLoose"),
+        vp: gl.getUniformLocation(p, "uVP"),
+        size: gl.getUniformLocation(p, "uSize"),
+        scale: gl.getUniformLocation(p, "uScale"),
+      };
+      gl.enable(gl.DEPTH_TEST);
+      this.resize();
+      this.rebuild(true);
+    } catch (error) {
+      this.resources.destroy();
+      throw error;
     }
-    gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || "link");
-    this.prog = p;
-    this.buf = { pos: gl.createBuffer()!, col: gl.createBuffer()!, loose: gl.createBuffer()! };
-    this.loc = {
-      pos: gl.getAttribLocation(p, "aPos"),
-      col: gl.getAttribLocation(p, "aCol"),
-      loose: gl.getAttribLocation(p, "aLoose"),
-      vp: gl.getUniformLocation(p, "uVP"),
-      size: gl.getUniformLocation(p, "uSize"),
-      scale: gl.getUniformLocation(p, "uScale"),
-    };
-    gl.enable(gl.DEPTH_TEST);
-    this.resize();
-    this.rebuild(true);
   }
 
   resize() {
@@ -351,7 +353,13 @@ export class Scatter3D {
 
   /** Make a visitor's picture the figure. It never leaves their browser. */
   async loadImage(file: Blob) {
+    if (this.disposed) throw new Error("Effect has been destroyed");
+    const request = ++this.imageRequest;
     const bmp = await createImageBitmap(file);
+    if (this.disposed || request !== this.imageRequest) {
+      bmp.close();
+      throw new Error("Image loading was superseded");
+    }
     this.picture?.close();
     this.picture = bmp;
     this.params.shape = "picture";
@@ -533,8 +541,11 @@ export class Scatter3D {
     return this.params.shape === "picture" && this.picture ? 1 : -1;
   }
   destroy() {
+    this.disposed = true;
+    this.imageRequest++;
     this.stop();
     this.picture?.close();
-    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    this.resources.destroy();
+    this.picture = null;
   }
 }
