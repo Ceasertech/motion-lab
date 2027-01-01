@@ -1,5 +1,7 @@
-import { useEffect, useRef, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { DEFAULT_FLUID, FluidSim, type FluidParams } from "../engines/fluid";
+import { isLite } from "./engines";
+import { observeInView, observeResize, subscribeMedia } from "./visibility";
 import { FLUID_PRESETS, type FluidPresetName } from "./fluidPresets";
 
 export type FluidBackgroundProps = {
@@ -21,8 +23,11 @@ export type FluidBackgroundProps = {
   style?: CSSProperties;
 };
 
-const hex = (h: string): [number, number, number] => {
-  const n = parseInt(h.replace("#", ""), 16);
+export const hex = (h: string): [number, number, number] | null => {
+  const value = h.trim().replace(/^#/, "");
+  if (!/^(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(value)) return null;
+  const expanded = value.length === 3 ? [...value].map((c) => c + c).join("") : value;
+  const n = Number.parseInt(expanded, 16);
   return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
 };
 
@@ -49,74 +54,101 @@ export const FluidBackground = ({
   const ref = useRef<HTMLCanvasElement>(null);
   const look = FLUID_PRESETS[preset] ?? FLUID_PRESETS.house;
   const layerOpacity = opacity ?? look.opacity;
+  const [lite, setLite] = useState(false);
 
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas) return;
-    const lite =
-      window.matchMedia?.("(pointer: coarse)").matches || window.innerWidth < 768 || (navigator.hardwareConcurrency ?? 8) <= 4;
-    const reduce = !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const lowPower = isLite();
+    setLite(lowPower);
+    const query = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    let inView = true;
+    let hasDrawn = false;
 
-    const size = () => (fixed ? { w: window.innerWidth, h: window.innerHeight } : { w: canvas.clientWidth, h: canvas.clientHeight });
     const fit = () => {
-      const scale = lite ? 0.6 : 1;
-      const { w, h } = size();
-      canvas.width = Math.max(1, Math.round(w * scale));
-      canvas.height = Math.max(1, Math.round(h * scale));
+      const scale = lowPower ? 0.6 : 1;
+      const w = Math.max(1, Math.round(canvas.clientWidth * scale));
+      const h = Math.max(1, Math.round(canvas.clientHeight * scale));
+      const changed = canvas.width !== w || canvas.height !== h;
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== h) canvas.height = h;
+      return changed;
     };
     fit();
+    const custom = colors?.map(hex).filter((c): c is [number, number, number] => c !== null);
 
     const merged: FluidParams = {
       ...DEFAULT_FLUID,
       autoSplats: true,
       splatInterval: 2.5,
       dyeStrength: 0.22,
-      pressureIterations: lite ? 8 : 16,
+      pressureIterations: lowPower ? 8 : 16,
       ...look.params,
-      ...(colors?.length ? { palette: colors.map(hex) } : {}),
+      ...(custom?.length ? { palette: custom } : {}),
       ...params,
     };
-    const sim = FluidSim.create(canvas, merged, lite ? { simResolution: 64, dyeResolution: 256 } : { simResolution: 96, dyeResolution: 512 }, true);
+    const sim = FluidSim.create(canvas, merged, lowPower ? { simResolution: 64, dyeResolution: 256 } : { simResolution: 96, dyeResolution: 512 }, true);
     if (!sim) return;
-    if (lite) {
+    if (lowPower) {
       // A narrow screen: the same splat covers far more of the text.
       sim.params.splatRadius = (merged.splatRadius ?? 0.25) * 0.55;
-      canvas.style.opacity = String(layerOpacity * 0.65);
+
     }
 
     sim.randomSplats(4);
-    if (reduce) {
-      for (let i = 0; i < 30; i++) sim.still();
-      return () => sim.destroy();
-    }
-
     let prev: { x: number; y: number } | null = null;
+    const onLeave = () => (prev = null);
+    const active = () => inView && !document.hidden && !query?.matches;
+    const sync = () => {
+      if (active()) {
+        sim.start();
+        hasDrawn = true;
+      } else {
+        sim.stop();
+        onLeave();
+        if (!hasDrawn && inView && !document.hidden && query?.matches) {
+          for (let i = 0; i < 30; i++) sim.still();
+          hasDrawn = true;
+        }
+      }
+    };
     const onMove = (e: PointerEvent) => {
+      if (!active()) return;
       const r = canvas.getBoundingClientRect();
       const x = e.clientX - r.left;
       const y = e.clientY - r.top;
+      if (x < 0 || y < 0 || x > r.width || y > r.height) {
+        onLeave();
+        return;
+      }
       if (prev) sim.pointerMove(x, y, prev.x, prev.y);
       prev = { x, y };
     };
-    const onLeave = () => (prev = null);
     const onResize = () => {
-      fit();
+      if (!fit()) return;
       sim.resize();
       sim.randomSplats(3);
+      if (query?.matches && inView && !document.hidden) sim.still();
     };
-    const onVisibility = () => (document.hidden ? sim.stop() : sim.start());
 
+    const disconnectResize = observeResize(canvas, onResize);
+    const disconnectVisibility = observeInView(canvas, (visible) => {
+      inView = visible;
+      sync();
+    });
+    const unsubscribeMedia = subscribeMedia(query, sync);
     window.addEventListener("pointermove", onMove, { passive: true });
     document.addEventListener("pointerleave", onLeave);
-    window.addEventListener("resize", onResize);
-    document.addEventListener("visibilitychange", onVisibility);
-    sim.start();
+    document.addEventListener("visibilitychange", sync);
+    sync();
 
     return () => {
+      disconnectResize();
+      disconnectVisibility();
+      unsubscribeMedia();
       window.removeEventListener("pointermove", onMove);
       document.removeEventListener("pointerleave", onLeave);
-      window.removeEventListener("resize", onResize);
-      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("visibilitychange", sync);
       sim.destroy();
     };
     // Rebuilt when the look changes; colours compared by value.
@@ -135,7 +167,7 @@ export const FluidBackground = ({
         height: "100%",
         pointerEvents: "none",
         zIndex,
-        opacity: layerOpacity,
+        opacity: layerOpacity * (lite ? 0.65 : 1),
         mixBlendMode: blend ?? look.blend,
         ...style,
       }}

@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ALL_EFFECTS } from "../engines/effects/registry";
 import type { EffectDef, Params, Pointer } from "../engines/effects/core";
+import { observeInView, subscribeMedia } from "./visibility";
 import { createEngine, defaults, isLite, prefersReduced, type Engine } from "./engines";
 
 export type EffectProps = {
@@ -50,17 +51,21 @@ export const Effect = forwardRef<EffectHandle, EffectProps>(function Effect(
   const pointer = useRef<Pointer>({ x: -9999, y: -9999, px: -9999, py: -9999, down: false, inside: false });
   const [nonce, setNonce] = useState(0);
   const [inView, setInView] = useState(true);
-  const [lite] = useState(() => liteProp ?? isLite());
-  const [reduced] = useState(prefersReduced);
+  const [autoLite] = useState(isLite);
+  const lite = liteProp ?? autoLite;
+  const [reduced, setReduced] = useState(prefersReduced);
+  const hasDrawn = useRef(false);
   const merged = useMemo(() => (def ? { ...defaults(def), ...params } : {}), [def, params]);
   const mergedRef = useRef(merged);
   mergedRef.current = merged;
-  // A released WebGL context cannot be reused, so every rebuild gets a new canvas.
-  const canvasKey = useMemo(() => Math.random().toString(36).slice(2), [def, lite, nonce]);
+  // Changing engine kind requires a fresh canvas (2D and WebGL contexts cannot mix).
+  const canvasKey = `${def?.id}:${def?.kind}:${lite}:${nonce}`;
 
   useImperativeHandle(ref, () => ({
     loadImage: async (file) => {
-      await engine.current?.loadImage?.(file);
+      const current = engine.current;
+      if (!current?.loadImage) throw new Error("This effect does not support image loading");
+      await current.loadImage(file);
     },
     restart: () => setNonce((n) => n + 1),
   }));
@@ -72,6 +77,7 @@ export const Effect = forwardRef<EffectHandle, EffectProps>(function Effect(
     const e = createEngine(def, canvas, overlayRef.current, live, pointer.current, lite);
     if (!e) return;
     e.setParams(live);
+    hasDrawn.current = false;
     engine.current = e;
     return () => {
       e.destroy();
@@ -86,25 +92,35 @@ export const Effect = forwardRef<EffectHandle, EffectProps>(function Effect(
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
-    const io = new IntersectionObserver(([en]) => setInView(en.isIntersecting), { threshold: 0.05 });
-    io.observe(el);
-    return () => io.disconnect();
+    return observeInView(el, setInView);
+  }, [def]);
+
+  useEffect(() => {
+    const query = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const sync = () => setReduced(!!query?.matches);
+    sync();
+    return subscribeMedia(query, sync);
   }, []);
 
   useEffect(() => {
     const sync = () => {
       const e = engine.current;
       if (!e) return;
-      if (!paused && !reduced && inView && !document.hidden) e.start();
-      else {
+      if (!paused && !reduced && inView && !document.hidden) {
+        e.start();
+        hasDrawn.current = true;
+      } else {
         e.stop();
-        if (reduced || paused) e.still();
+        if (!hasDrawn.current && (reduced || paused) && inView && !document.hidden) {
+          e.still();
+          hasDrawn.current = true;
+        }
       }
     };
     sync();
     document.addEventListener("visibilitychange", sync);
     return () => document.removeEventListener("visibilitychange", sync);
-  }, [paused, reduced, inView, canvasKey]);
+  }, [paused, reduced, inView, canvasKey, def]);
 
   // Wheel zoom for the 3D effects, without scrolling the page underneath.
   useEffect(() => {
@@ -117,6 +133,13 @@ export const Effect = forwardRef<EffectHandle, EffectProps>(function Effect(
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
   }, [def, interactive]);
+
+  useEffect(() => {
+    if (!interactive) {
+      Object.assign(pointer.current, { inside: false, down: false });
+      engine.current?.leave();
+    }
+  }, [interactive]);
 
   if (!def) {
     if (typeof console !== "undefined") console.warn(`[motion-lab] unknown effect "${String(effect)}"`);
@@ -132,7 +155,7 @@ export const Effect = forwardRef<EffectHandle, EffectProps>(function Effect(
     <div
       ref={wrapRef}
       className={className}
-      style={{ position: "relative", overflow: "hidden", touchAction: interactive ? "none" : undefined, ...style }}
+      style={{ position: "relative", overflow: "hidden", touchAction: interactive ? "none" : undefined, pointerEvents: interactive ? undefined : "none", ...style }}
       role={label ? "img" : undefined}
       aria-label={label}
       aria-hidden={label ? undefined : true}
@@ -150,12 +173,20 @@ export const Effect = forwardRef<EffectHandle, EffectProps>(function Effect(
             engine.current?.move(p.x, p.y);
           }}
           onPointerDown={(e) => {
-            e.currentTarget.setPointerCapture(e.pointerId);
+            e.currentTarget.setPointerCapture?.(e.pointerId);
             const p = local(e);
             Object.assign(pointer.current, { x: p.x, y: p.y, px: p.x, py: p.y, down: true, inside: true });
             engine.current?.down(p.x, p.y);
           }}
           onPointerUp={() => {
+            pointer.current.down = false;
+            engine.current?.up();
+          }}
+          onPointerCancel={() => {
+            Object.assign(pointer.current, { inside: false, down: false });
+            engine.current?.leave();
+          }}
+          onLostPointerCapture={() => {
             pointer.current.down = false;
             engine.current?.up();
           }}
